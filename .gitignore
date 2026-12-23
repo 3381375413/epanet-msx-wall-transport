@@ -1,0 +1,11 @@
+build*/
+out/
+*.dll
+*.exe
+*.obj
+*.exp
+*.lib
+*.pdb
+*.rpt
+*.out
+msx_timing.csv

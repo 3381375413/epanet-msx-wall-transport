@@ -1,0 +1,372 @@
+diff --git a/src/solver/msxqual.c b/src/solver/msxqual.c
+index 747d2dd..c6970ae 100644
+--- a/src/solver/msxqual.c
++++ b/src/solver/msxqual.c
+@@ -51,11 +51,19 @@ extern MSXproject  MSX;                // MSX project data
+ 
+ static double *WallShiftWorkspace = NULL;
+ static size_t WallShiftWorkspaceStride = 0;
++static int UseRestartWallShift = FALSE;
+ #ifdef USE_OPENMP
++enum WallShiftChunkMode
++{
++    WALL_SHIFT_CHUNK_ADAPTIVE = 0,
++    WALL_SHIFT_CHUNK_FIXED64,
++    WALL_SHIFT_CHUNK_STATIC,
++    WALL_SHIFT_CHUNK_DYNAMIC1
++};
+ static int *ActiveWallPipes = NULL;
+ static uint64_t *ActiveWallOldSegments = NULL;
+ static uint64_t *ActiveWallNewSegments = NULL;
+-static int UseFixedWallShiftChunk64 = FALSE;
++static int WallShiftChunkMode = WALL_SHIFT_CHUNK_ADAPTIVE;
+ static int WallShiftThreadCount = 1;
+ #endif
+ 
+@@ -107,6 +115,12 @@ static int    flowdirchanged(void);
+ static void   advectSegs(double dt);
+ static void   getNewSegWallQual(int k, double dt, Pseg seg);
+ static void   shiftSegWallQual(int k, double dt, double *workspace);
++static void   shiftSegWallQualRestart(int k, double dt, double *workspace);
++static void   shiftSegWallQualSelected(int k, double dt, double *workspace);
++#ifdef USE_OPENMP
++static void   getWallShiftChunkParameters(int activePipeCount, int *chunkSize,
++                                          int *targetChunkCount);
++#endif
+ static void   getWallRemapSegmentCounts(int k, double dt, uint64_t *oldSegments,
+                                         uint64_t *newSegments);
+ static void   sourceInput(int n, double vout, double dt);
+@@ -144,6 +158,13 @@ int  MSXqual_open()
+     MSX.Saveflag = 0;
+     MSX.OutOfMemory = FALSE;
+     MSX.HasWallSpecies = FALSE;
++    UseRestartWallShift = FALSE;
++
++    {
++        const char *algorithmMode = getenv("MSX_WALL_SHIFT_ALGORITHM");
++        if (algorithmMode != NULL && strcmp(algorithmMode, "restart") == 0)
++            UseRestartWallShift = TRUE;
++    }
+ 
+     // --- initialize array pointers to null
+ 
+@@ -159,7 +180,7 @@ int  MSXqual_open()
+     ActiveWallPipes = NULL;
+     ActiveWallOldSegments = NULL;
+     ActiveWallNewSegments = NULL;
+-    UseFixedWallShiftChunk64 = FALSE;
++    WallShiftChunkMode = WALL_SHIFT_CHUNK_ADAPTIVE;
+     WallShiftThreadCount = 1;
+ #endif
+ 
+@@ -185,9 +206,13 @@ int  MSXqual_open()
+         int requestedThreads;
+ 
+         if (chunkMode != NULL && strcmp(chunkMode, "fixed64") == 0)
+-        {
+-            UseFixedWallShiftChunk64 = TRUE;
+-        }
++            WallShiftChunkMode = WALL_SHIFT_CHUNK_FIXED64;
++        else if (chunkMode != NULL && strcmp(chunkMode, "static") == 0)
++            WallShiftChunkMode = WALL_SHIFT_CHUNK_STATIC;
++        else if (chunkMode != NULL && strcmp(chunkMode, "dynamic1") == 0)
++            WallShiftChunkMode = WALL_SHIFT_CHUNK_DYNAMIC1;
++        else
++            WallShiftChunkMode = WALL_SHIFT_CHUNK_ADAPTIVE;
+         WallShiftThreadCount = omp_get_max_threads();
+         requestedThreads = (threadText == NULL) ? 0 : atoi(threadText);
+         if (requestedThreads > 0 && requestedThreads < WallShiftThreadCount)
+@@ -631,9 +656,10 @@ int MSXqual_close()
+     FREE(ActiveWallPipes);
+     FREE(ActiveWallOldSegments);
+     FREE(ActiveWallNewSegments);
+-    UseFixedWallShiftChunk64 = FALSE;
++    WallShiftChunkMode = WALL_SHIFT_CHUNK_ADAPTIVE;
+     WallShiftThreadCount = 1;
+ #endif
++    UseRestartWallShift = FALSE;
+     FREE(MSX.FirstSeg);
+     FREE(MSX.LastSeg);
+     FREE(MSX.NewSeg);
+@@ -969,6 +995,7 @@ void advectSegs(double dt)
+ */
+ {
+     int k, m;
++    int collectWallStats;
+ #ifdef USE_OPENMP
+     int activePipeCount, chunkSize, nextActiveIndex, targetChunkCount;
+ #endif
+@@ -998,14 +1025,20 @@ void advectSegs(double dt)
+ 
+     if ( MSX.HasWallSpecies )
+     {
+-        if (MSXmechanismStats_isEnabled()) MSXmechanismStats_beginStep();
++        collectWallStats = MSXmechanismStats_isEnabled();
++#ifdef USE_OPENMP
++        collectWallStats = MSXmechanismStats_isEnabled() &&
++            (WallShiftChunkMode == WALL_SHIFT_CHUNK_ADAPTIVE ||
++             WallShiftChunkMode == WALL_SHIFT_CHUNK_FIXED64);
++#endif
++        if (collectWallStats) MSXmechanismStats_beginStep();
+ #ifdef USE_OPENMP
+         activePipeCount = 0;
+         for (k=1; k<=MSX.Nobjects[LINK]; k++)
+         {
+             if ( MSX.NewSeg[k] == NULL ||
+                  MSX.Link[k].len == 0.0 || MSX.Q[k] == 0.0 ) continue;
+-            if (MSXmechanismStats_isEnabled())
++            if (collectWallStats)
+             {
+                 getWallRemapSegmentCounts(k, dt,
+                     &ActiveWallOldSegments[activePipeCount],
+@@ -1016,17 +1049,8 @@ void advectSegs(double dt)
+             ActiveWallPipes[activePipeCount++] = k;
+         }
+ 
+-        if (UseFixedWallShiftChunk64)
+-        {
+-            chunkSize = 64;
+-        }
+-        else
+-        {
+-            targetChunkCount = 4 * WallShiftThreadCount;
+-            if (targetChunkCount < 1) targetChunkCount = 1;
+-            chunkSize = (activePipeCount + targetChunkCount - 1) / targetChunkCount;
+-            if (chunkSize < 1) chunkSize = 1;
+-        }
++        getWallShiftChunkParameters(activePipeCount, &chunkSize,
++                                    &targetChunkCount);
+ #endif
+ 
+         timer = MSXtiming_wallTimeMs();
+@@ -1035,9 +1059,22 @@ void advectSegs(double dt)
+ #pragma omp parallel shared(nextActiveIndex)
+         {
+             int activeIndex, chunkEnd, chunkStart;
+-            if (omp_get_thread_num() < WallShiftThreadCount)
++            int threadId = omp_get_thread_num();
++            if (threadId < WallShiftThreadCount)
+             {
+-                while (TRUE)
++                if (WallShiftChunkMode == WALL_SHIFT_CHUNK_STATIC)
++                {
++                    chunkStart = (int)(((int64_t)activePipeCount * threadId) /
++                                       WallShiftThreadCount);
++                    chunkEnd = (int)(((int64_t)activePipeCount * (threadId + 1)) /
++                                     WallShiftThreadCount);
++                    for (activeIndex=chunkStart; activeIndex<chunkEnd; activeIndex++)
++                    {
++                        int pipeIndex = ActiveWallPipes[activeIndex];
++                        getNewSegWallQual(pipeIndex, dt, MSX.NewSeg[pipeIndex]);
++                    }
++                }
++                else while (TRUE)
+                 {
+ #pragma omp critical(msx_wall_chunk_queue)
+                     {
+@@ -1071,11 +1108,31 @@ void advectSegs(double dt)
+         {
+             int activeIndex, chunkEnd, chunkStart;
+             uint64_t workerChunks = 0, workerPipes = 0, workerOld = 0, workerNew = 0;
+-            if (omp_get_thread_num() < WallShiftThreadCount)
++            int threadId = omp_get_thread_num();
++            if (threadId < WallShiftThreadCount)
+             {
+                 double *workspace = WallShiftWorkspace +
+-                    (size_t)omp_get_thread_num() * WallShiftWorkspaceStride;
+-                while (TRUE)
++                    (size_t)threadId * WallShiftWorkspaceStride;
++                if (WallShiftChunkMode == WALL_SHIFT_CHUNK_STATIC)
++                {
++                    chunkStart = (int)(((int64_t)activePipeCount * threadId) /
++                                       WallShiftThreadCount);
++                    chunkEnd = (int)(((int64_t)activePipeCount * (threadId + 1)) /
++                                     WallShiftThreadCount);
++                    if (chunkEnd > chunkStart) workerChunks++;
++                    for (activeIndex=chunkStart; activeIndex<chunkEnd; activeIndex++)
++                    {
++                        int pipeIndex = ActiveWallPipes[activeIndex];
++                        if (collectWallStats)
++                        {
++                            workerPipes++;
++                            workerOld += ActiveWallOldSegments[activeIndex];
++                            workerNew += ActiveWallNewSegments[activeIndex];
++                        }
++                        shiftSegWallQualSelected(pipeIndex, dt, workspace);
++                    }
++                }
++                else while (TRUE)
+                 {
+ #pragma omp critical(msx_wall_chunk_queue)
+                     {
+@@ -1088,17 +1145,17 @@ void advectSegs(double dt)
+                     for (activeIndex=chunkStart; activeIndex<chunkEnd; activeIndex++)
+                     {
+                         int pipeIndex = ActiveWallPipes[activeIndex];
+-                        if (MSXmechanismStats_isEnabled())
++                        if (collectWallStats)
+                         {
+                             workerPipes++;
+                             workerOld += ActiveWallOldSegments[activeIndex];
+                             workerNew += ActiveWallNewSegments[activeIndex];
+                         }
+-                        shiftSegWallQual(pipeIndex, dt, workspace);
++                        shiftSegWallQualSelected(pipeIndex, dt, workspace);
+                     }
+                 }
+-                if (MSXmechanismStats_isEnabled())
+-                    MSXmechanismStats_recordWorker(omp_get_thread_num(), workerChunks,
++                if (collectWallStats)
++                    MSXmechanismStats_recordWorker(threadId, workerChunks,
+                         workerPipes, workerOld, workerNew);
+             }
+         }
+@@ -1107,14 +1164,14 @@ void advectSegs(double dt)
+         {
+             if ( MSX.NewSeg[k] == NULL ||
+                  MSX.Link[k].len == 0.0 || MSX.Q[k] == 0.0 ) continue;
+-            shiftSegWallQual(k, dt, MSX.C1);
++            shiftSegWallQualSelected(k, dt, MSX.C1);
+         }
+ #endif
+         wallShiftMs = MSXtiming_wallTimeMs() - timer;
+-        if (MSXmechanismStats_isEnabled())
++        if (collectWallStats)
+             MSXmechanismStats_endStep(WallShiftThreadCount, chunkSize,
+-                UseFixedWallShiftChunk64 ? (activePipeCount + 63) / 64 : targetChunkCount,
+-                UseFixedWallShiftChunk64, TRUE);
++                targetChunkCount,
++                WallShiftChunkMode == WALL_SHIFT_CHUNK_FIXED64, TRUE);
+     }
+ 
+     elapsedMs = MSXtiming_wallTimeMs() - advectStartMs;
+@@ -1127,6 +1184,37 @@ void advectSegs(double dt)
+ 
+ //=============================================================================
+ 
++#ifdef USE_OPENMP
++static void getWallShiftChunkParameters(int activePipeCount, int *chunkSize,
++                                        int *targetChunkCount)
++{
++    if (WallShiftChunkMode == WALL_SHIFT_CHUNK_FIXED64)
++    {
++        *chunkSize = 64;
++        *targetChunkCount = (activePipeCount + 63) / 64;
++    }
++    else if (WallShiftChunkMode == WALL_SHIFT_CHUNK_STATIC)
++    {
++        *targetChunkCount = WallShiftThreadCount;
++        *chunkSize = (activePipeCount + *targetChunkCount - 1) / *targetChunkCount;
++    }
++    else if (WallShiftChunkMode == WALL_SHIFT_CHUNK_DYNAMIC1)
++    {
++        *chunkSize = 1;
++        *targetChunkCount = activePipeCount;
++    }
++    else
++    {
++        *targetChunkCount = 4 * WallShiftThreadCount;
++        if (*targetChunkCount < 1) *targetChunkCount = 1;
++        *chunkSize = (activePipeCount + *targetChunkCount - 1) / *targetChunkCount;
++    }
++    if (*chunkSize < 1) *chunkSize = 1;
++}
++#endif
++
++//=============================================================================
++
+ static void getWallRemapSegmentCounts(int k, double dt, uint64_t *oldSegments,
+                                       uint64_t *newSegments)
+ {
+@@ -1336,6 +1424,91 @@ void shiftSegWallQual(int k, double dt, double *workspace)
+     }
+ }
+ 
++//=============================================================================
++
++static void shiftSegWallQualSelected(int k, double dt, double *workspace)
++{
++    if (UseRestartWallShift)
++        shiftSegWallQualRestart(k, dt, workspace);
++    else
++        shiftSegWallQual(k, dt, workspace);
++}
++
++//=============================================================================
++
++static void shiftSegWallQualRestart(int k, double dt, double *workspace)
++/*
++**  Purpose:
++**    recomputes retained WALL concentrations with the Original restart
++**    scan for each destination segment, using the caller's private workspace.
++*/
++{
++    Pseg seg1, seg2;
++    int m;
++    double v, vin, vstart, vend, vcur, vsum;
++
++    // --- find volume of water displaced in pipe
++
++    v = LINKVOL(k);
++    vin = ABS((double)MSX.Q[k]) * dt;
++    if (vin > v) vin = v;
++
++    // --- set future start position (measured by pipe volume) of original last segment
++
++    vstart = vin;
++
++    // --- examine each segment, from upstream to downstream
++
++    for (seg1 = MSX.LastSeg[k]; seg1 != NULL; seg1 = seg1->next)
++    {
++        // --- initialize a "mixture" WQ
++        //     if vstart >= v the segment seg1 will be out of the pipe,
++        //     so no need to track wall concentration of this segment
++
++        if (vstart >= v) break;
++        for (m = 1; m <= MSX.Nobjects[SPECIES]; m++) workspace[m] = 0.0;
++
++        // --- find the future end position of this segment
++
++        vend = vstart + seg1->v;
++        if (vend > v) vend = v;
++        vcur = vstart;
++        vsum = 0.0;
++
++        // --- find volume taken up by the segment after it moves down the pipe
++
++        for (seg2 = MSX.LastSeg[k]; seg2 != NULL; seg2 = seg2->next)
++        {
++            if (seg2->v == 0.0) continue;
++            vsum += seg2->v;
++            if (vsum >= vstart && vsum <= vend)
++            {
++                for (m = 1; m <= MSX.Nobjects[SPECIES]; m++)
++                {
++                    if (MSX.Species[m].type == WALL)
++                        workspace[m] += (vsum - vcur) * seg2->c[m];
++                }
++                vcur = vsum;
++            }
++            if (vsum >= vend) break;
++        }
++
++        // --- update the wall species concentrations in the segment
++
++        for (m = 1; m <= MSX.Nobjects[SPECIES]; m++)
++        {
++            if (MSX.Species[m].type != WALL) continue;
++            if (seg2 != NULL) workspace[m] += (vend - vcur) * seg2->c[m];
++            seg1->c[m] = workspace[m] / (vend - vstart);
++            if (seg1->c[m] < 0.0) seg1->c[m] = 0.0;
++        }
++
++        // --- re-start at the current end location
++
++        vstart = vend;
++    }
++}
++
+ 
+ //=============================================================================
+ 

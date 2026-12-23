@@ -1,0 +1,750 @@
+diff --git a/src/solver/msxmechanismstats.c b/src/solver/msxmechanismstats.c
+new file mode 100644
+index 0000000..62302b4
+--- /dev/null
++++ b/src/solver/msxmechanismstats.c
+@@ -0,0 +1,74 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++#include <math.h>
++#include "msxmechanismstats.h"
++
++static int Enabled = 0, LinkCount = 0, MaxThreads = 0, Step = 0;
++static FILE *StepFile = NULL, *ThreadFile = NULL;
++static uint64_t TotalOld, TotalNew, WorkQuadratic, WorkLinear, ActivePipes, MaxNew;
++static long double SumNewSquared;
++static uint64_t *NewByPipe = NULL, *WorkerChunks = NULL, *WorkerPipes = NULL;
++static uint64_t *WorkerOld = NULL, *WorkerNew = NULL;
++
++static int compareUint64(const void *a, const void *b)
++{
++    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
++    return (x > y) - (x < y);
++}
++
++void MSXmechanismStats_open(int linkCount, int maxThreads)
++{
++    const char *enabled = getenv("MSX_MECHANISM_STATS");
++    Enabled = (enabled != NULL && strcmp(enabled, "1") == 0);
++    if (!Enabled) return;
++    LinkCount = linkCount; MaxThreads = maxThreads < 1 ? 1 : maxThreads;
++    NewByPipe = (uint64_t *)calloc((size_t)LinkCount + 1, sizeof(uint64_t));
++    WorkerChunks = (uint64_t *)calloc((size_t)MaxThreads, sizeof(uint64_t));
++    WorkerPipes = (uint64_t *)calloc((size_t)MaxThreads, sizeof(uint64_t));
++    WorkerOld = (uint64_t *)calloc((size_t)MaxThreads, sizeof(uint64_t));
++    WorkerNew = (uint64_t *)calloc((size_t)MaxThreads, sizeof(uint64_t));
++    StepFile = fopen("msx_mechanism_step_stats.csv", "w");
++    ThreadFile = fopen("msx_mechanism_thread_stats.csv", "w");
++    if (!NewByPipe || !WorkerChunks || !WorkerPipes || !WorkerOld || !WorkerNew || !StepFile || !ThreadFile) { MSXmechanismStats_close(); return; }
++    fprintf(StepFile, "step_index,active_pipe_count,total_old_segments,total_new_segments,work_quadratic,work_linear,mean_new_segments_per_active_pipe,nnew_cv,p95_new_segments_per_active_pipe,max_new_segments_per_active_pipe,longest_pipe_new_segment_share,wall_shift_threads,chunk_size,target_chunk_count,chunk_mode\n");
++    fprintf(ThreadFile, "step_index,thread_id,active,chunk_count,pipe_count,old_segments,new_segments,new_segment_share\n");
++}
++
++void MSXmechanismStats_close(void)
++{
++    if (StepFile) fclose(StepFile); if (ThreadFile) fclose(ThreadFile); StepFile = ThreadFile = NULL;
++    free(NewByPipe); free(WorkerChunks); free(WorkerPipes); free(WorkerOld); free(WorkerNew);
++    NewByPipe = WorkerChunks = WorkerPipes = WorkerOld = WorkerNew = NULL; Enabled = 0;
++}
++int MSXmechanismStats_isEnabled(void) { return Enabled; }
++void MSXmechanismStats_beginStep(void)
++{
++    if (!Enabled) return;
++    TotalOld = TotalNew = WorkQuadratic = WorkLinear = ActivePipes = MaxNew = 0; SumNewSquared = 0.0;
++    memset(NewByPipe, 0, ((size_t)LinkCount + 1) * sizeof(uint64_t));
++    memset(WorkerChunks, 0, (size_t)MaxThreads * sizeof(uint64_t)); memset(WorkerPipes, 0, (size_t)MaxThreads * sizeof(uint64_t));
++    memset(WorkerOld, 0, (size_t)MaxThreads * sizeof(uint64_t)); memset(WorkerNew, 0, (size_t)MaxThreads * sizeof(uint64_t));
++}
++void MSXmechanismStats_recordPipe(uint64_t oldSegments, uint64_t newSegments)
++{
++    if (!Enabled || ActivePipes >= (uint64_t)LinkCount) return;
++    NewByPipe[ActivePipes++] = newSegments; TotalOld += oldSegments; TotalNew += newSegments;
++    WorkQuadratic += oldSegments * newSegments; WorkLinear += oldSegments + newSegments; SumNewSquared += (long double)newSegments * (long double)newSegments;
++    if (newSegments > MaxNew) MaxNew = newSegments;
++}
++void MSXmechanismStats_recordWorker(int threadId, uint64_t chunkCount, uint64_t pipeCount, uint64_t oldSegments, uint64_t newSegments)
++{
++    if (!Enabled || threadId < 0 || threadId >= MaxThreads) return;
++    WorkerChunks[threadId] = chunkCount; WorkerPipes[threadId] = pipeCount; WorkerOld[threadId] = oldSegments; WorkerNew[threadId] = newSegments;
++}
++void MSXmechanismStats_endStep(int wallThreads, int chunkSize, int targetChunkCount, int fixed64, int emitWorkerRows)
++{
++    uint64_t p95 = 0; int i; double mean = 0.0, cv = 0.0;
++    if (!Enabled) return;
++    if (ActivePipes > 0) { uint64_t rank = (95 * ActivePipes + 99) / 100; qsort(NewByPipe, (size_t)ActivePipes, sizeof(uint64_t), compareUint64); p95 = NewByPipe[rank - 1]; mean = (double)TotalNew / ActivePipes; if (mean > 0.0) { double variance = (double)(SumNewSquared / ActivePipes) - mean * mean; if (variance < 0.0) variance = 0.0; cv = sqrt(variance) / mean; } }
++    fprintf(StepFile, "%d,%llu,%llu,%llu,%llu,%llu,%.9g,%.9g,%llu,%llu,%.9g,%d,%d,%d,%s\n", Step++, (unsigned long long)ActivePipes, (unsigned long long)TotalOld, (unsigned long long)TotalNew, (unsigned long long)WorkQuadratic, (unsigned long long)WorkLinear, mean, cv, (unsigned long long)p95, (unsigned long long)MaxNew, TotalNew ? (double)MaxNew / TotalNew : 0.0, wallThreads, chunkSize, targetChunkCount, fixed64 ? "fixed64" : "adaptive");
++    if (emitWorkerRows) for (i=0; i<wallThreads && i<MaxThreads; i++) fprintf(ThreadFile, "%d,%d,%d,%llu,%llu,%llu,%llu,%.9g\n", Step-1, i, WorkerPipes[i] > 0 ? 1 : 0, (unsigned long long)WorkerChunks[i], (unsigned long long)WorkerPipes[i], (unsigned long long)WorkerOld[i], (unsigned long long)WorkerNew[i], TotalNew ? (double)WorkerNew[i] / TotalNew : 0.0);
++    fflush(StepFile); fflush(ThreadFile);
++}
+diff --git a/src/solver/msxmechanismstats.h b/src/solver/msxmechanismstats.h
+new file mode 100644
+index 0000000..53dce8a
+--- /dev/null
++++ b/src/solver/msxmechanismstats.h
+@@ -0,0 +1,16 @@
++#ifndef MSXMECHANISMSTATS_H
++#define MSXMECHANISMSTATS_H
++
++#include <stdint.h>
++
++void MSXmechanismStats_open(int linkCount, int maxThreads);
++void MSXmechanismStats_close(void);
++int MSXmechanismStats_isEnabled(void);
++void MSXmechanismStats_beginStep(void);
++void MSXmechanismStats_recordPipe(uint64_t oldSegments, uint64_t newSegments);
++void MSXmechanismStats_recordWorker(int threadId, uint64_t chunkCount,
++    uint64_t pipeCount, uint64_t oldSegments, uint64_t newSegments);
++void MSXmechanismStats_endStep(int wallThreads, int chunkSize,
++    int targetChunkCount, int fixed64, int emitWorkerRows);
++
++#endif
+diff --git a/src/solver/msxqual.c b/src/solver/msxqual.c
+index 70366c8..747d2dd 100644
+--- a/src/solver/msxqual.c
++++ b/src/solver/msxqual.c
+@@ -13,12 +13,18 @@
+ #include <string.h>
+ #include <math.h>
+ #include <stdlib.h>
++#include <stdint.h>
++
++#ifdef USE_OPENMP
++#include <omp.h>
++#endif
+ 
+ #include "msxtypes.h"
+ //#include "mempool.h"
+ #include "msxutils.h"
+ #include "dispersion.h"
+ #include "msxtiming.h"
++#include "msxmechanismstats.h"
+ 
+ // Macros to identify upstream & downstream nodes of a link
+ // under the current flow and to compute link volume
+@@ -43,6 +49,16 @@ extern MSXproject  MSX;                // MSX project data
+ //static char           OutOfMemory;     // out of memory indicator
+ //static alloc_handle_t *QualPool;       // memory pool
+ 
++static double *WallShiftWorkspace = NULL;
++static size_t WallShiftWorkspaceStride = 0;
++#ifdef USE_OPENMP
++static int *ActiveWallPipes = NULL;
++static uint64_t *ActiveWallOldSegments = NULL;
++static uint64_t *ActiveWallNewSegments = NULL;
++static int UseFixedWallShiftChunk64 = FALSE;
++static int WallShiftThreadCount = 1;
++#endif
++
+ // Stagnant flow tolerance
+ const double Q_STAGNANT = 0.005 / GPMperCFS;     // 0.005 gpm = 1.114e-5 cfs
+ 
+@@ -90,7 +106,9 @@ static void   initSegs(void);
+ static int    flowdirchanged(void);
+ static void   advectSegs(double dt);
+ static void   getNewSegWallQual(int k, double dt, Pseg seg);
+-static void   shiftSegWallQual(int k, double dt);
++static void   shiftSegWallQual(int k, double dt, double *workspace);
++static void   getWallRemapSegmentCounts(int k, double dt, uint64_t *oldSegments,
++                                        uint64_t *newSegments);
+ static void   sourceInput(int n, double vout, double dt);
+ static void   addSource(int n, Psource source, double v, double dt);
+ static double getSourceQual(Psource source);
+@@ -135,6 +153,15 @@ int  MSXqual_open()
+     MSX.NewSeg = NULL;
+     MSX.FlowDir = NULL;
+     MSX.MassIn = NULL;
++    WallShiftWorkspace = NULL;
++    WallShiftWorkspaceStride = 0;
++#ifdef USE_OPENMP
++    ActiveWallPipes = NULL;
++    ActiveWallOldSegments = NULL;
++    ActiveWallNewSegments = NULL;
++    UseFixedWallShiftChunk64 = FALSE;
++    WallShiftThreadCount = 1;
++#endif
+ 
+ 
+     // --- open the chemistry system
+@@ -150,6 +177,39 @@ int  MSXqual_open()
+ // --- allocate memory used for species concentrations
+ 
+     MSX.C1 = (double *) calloc(MSX.Nobjects[SPECIES]+1, sizeof(double));
++
++#ifdef USE_OPENMP
++    {
++        const char *chunkMode = getenv("MSX_WALL_SHIFT_CHUNK_MODE");
++        const char *threadText = getenv("MSX_WALL_SHIFT_THREADS");
++        int requestedThreads;
++
++        if (chunkMode != NULL && strcmp(chunkMode, "fixed64") == 0)
++        {
++            UseFixedWallShiftChunk64 = TRUE;
++        }
++        WallShiftThreadCount = omp_get_max_threads();
++        requestedThreads = (threadText == NULL) ? 0 : atoi(threadText);
++        if (requestedThreads > 0 && requestedThreads < WallShiftThreadCount)
++        {
++            WallShiftThreadCount = requestedThreads;
++        }
++
++        WallShiftWorkspaceStride = (size_t)MSX.Nobjects[SPECIES] + 1;
++        if (WallShiftWorkspaceStride <= SIZE_MAX / (size_t)omp_get_max_threads())
++        {
++            WallShiftWorkspace = (double *)calloc(
++                WallShiftWorkspaceStride * (size_t)omp_get_max_threads(), sizeof(double));
++        }
++    }
++    ActiveWallPipes = (int *)calloc(MSX.Nobjects[LINK] + 1, sizeof(int));
++    MSXmechanismStats_open(MSX.Nobjects[LINK], omp_get_max_threads());
++    if (MSXmechanismStats_isEnabled())
++    {
++        ActiveWallOldSegments = (uint64_t *)calloc(MSX.Nobjects[LINK] + 1, sizeof(uint64_t));
++        ActiveWallNewSegments = (uint64_t *)calloc(MSX.Nobjects[LINK] + 1, sizeof(uint64_t));
++    }
++#endif
+    
+     MSX.MassBalance.initial = (double*)calloc(MSX.Nobjects[SPECIES] + 1, sizeof(double));
+     MSX.MassBalance.inflow =  (double*)calloc(MSX.Nobjects[SPECIES] + 1, sizeof(double));
+@@ -185,6 +245,15 @@ int  MSXqual_open()
+ // --- check for successful memory allocation
+ 
+     CALL(errcode, MEMCHECK(MSX.C1));
++#ifdef USE_OPENMP
++    CALL(errcode, MEMCHECK(WallShiftWorkspace));
++    CALL(errcode, MEMCHECK(ActiveWallPipes));
++    if (MSXmechanismStats_isEnabled())
++    {
++        CALL(errcode, MEMCHECK(ActiveWallOldSegments));
++        CALL(errcode, MEMCHECK(ActiveWallNewSegments));
++    }
++#endif
+     CALL(errcode, MEMCHECK(MSX.FirstSeg));
+     CALL(errcode, MEMCHECK(MSX.LastSeg));
+     CALL(errcode, MEMCHECK(MSX.NewSeg));
+@@ -553,8 +622,18 @@ int MSXqual_close()
+     if (!MSX.ProjectOpened) return 0;
+     MSXchem_close();
+     MSXtiming_close();
++    MSXmechanismStats_close();
+ 
+     FREE(MSX.C1);
++    FREE(WallShiftWorkspace);
++    WallShiftWorkspaceStride = 0;
++#ifdef USE_OPENMP
++    FREE(ActiveWallPipes);
++    FREE(ActiveWallOldSegments);
++    FREE(ActiveWallNewSegments);
++    UseFixedWallShiftChunk64 = FALSE;
++    WallShiftThreadCount = 1;
++#endif
+     FREE(MSX.FirstSeg);
+     FREE(MSX.LastSeg);
+     FREE(MSX.NewSeg);
+@@ -890,6 +969,9 @@ void advectSegs(double dt)
+ */
+ {
+     int k, m;
++#ifdef USE_OPENMP
++    int activePipeCount, chunkSize, nextActiveIndex, targetChunkCount;
++#endif
+     double advectStartMs, timer;
+     double newsegMs = 0.0;
+     double wallNewsegMs = 0.0;
+@@ -912,24 +994,127 @@ void advectSegs(double dt)
+         MSX.NewSeg[k] = MSXqual_getFreeSeg(0.0, MSX.C1);
+         newsegMs += MSXtiming_wallTimeMs() - timer;
+ 
+-    // --- skip zero-length links (pumps & valves) & no-flow links
++    }
+ 
+-        if ( MSX.NewSeg[k] == NULL ||
+-             MSX.Link[(k)].len == 0.0 || MSX.Q[k] == 0.0 ) continue;
++    if ( MSX.HasWallSpecies )
++    {
++        if (MSXmechanismStats_isEnabled()) MSXmechanismStats_beginStep();
++#ifdef USE_OPENMP
++        activePipeCount = 0;
++        for (k=1; k<=MSX.Nobjects[LINK]; k++)
++        {
++            if ( MSX.NewSeg[k] == NULL ||
++                 MSX.Link[k].len == 0.0 || MSX.Q[k] == 0.0 ) continue;
++            if (MSXmechanismStats_isEnabled())
++            {
++                getWallRemapSegmentCounts(k, dt,
++                    &ActiveWallOldSegments[activePipeCount],
++                    &ActiveWallNewSegments[activePipeCount]);
++                MSXmechanismStats_recordPipe(ActiveWallOldSegments[activePipeCount],
++                    ActiveWallNewSegments[activePipeCount]);
++            }
++            ActiveWallPipes[activePipeCount++] = k;
++        }
+ 
+-    // --- find conc. of wall species in new segment to be added
+-    //     and adjust conc. of wall species to reflect shifted
+-    //     positions of existing segments
++        if (UseFixedWallShiftChunk64)
++        {
++            chunkSize = 64;
++        }
++        else
++        {
++            targetChunkCount = 4 * WallShiftThreadCount;
++            if (targetChunkCount < 1) targetChunkCount = 1;
++            chunkSize = (activePipeCount + targetChunkCount - 1) / targetChunkCount;
++            if (chunkSize < 1) chunkSize = 1;
++        }
++#endif
+ 
+-        if ( MSX.HasWallSpecies )
++        timer = MSXtiming_wallTimeMs();
++#ifdef USE_OPENMP
++        nextActiveIndex = 0;
++#pragma omp parallel shared(nextActiveIndex)
+         {
+-            timer = MSXtiming_wallTimeMs();
++            int activeIndex, chunkEnd, chunkStart;
++            if (omp_get_thread_num() < WallShiftThreadCount)
++            {
++                while (TRUE)
++                {
++#pragma omp critical(msx_wall_chunk_queue)
++                    {
++                        chunkStart = nextActiveIndex;
++                        nextActiveIndex += chunkSize;
++                    }
++                    if (chunkStart >= activePipeCount) break;
++                    chunkEnd = MIN(chunkStart + chunkSize, activePipeCount);
++                    for (activeIndex=chunkStart; activeIndex<chunkEnd; activeIndex++)
++                    {
++                        int pipeIndex = ActiveWallPipes[activeIndex];
++                        getNewSegWallQual(pipeIndex, dt, MSX.NewSeg[pipeIndex]);
++                    }
++                }
++            }
++        }
++#else
++        for (k=1; k<=MSX.Nobjects[LINK]; k++)
++        {
++            if ( MSX.NewSeg[k] == NULL ||
++                 MSX.Link[k].len == 0.0 || MSX.Q[k] == 0.0 ) continue;
+             getNewSegWallQual(k, dt, MSX.NewSeg[k]);
+-            wallNewsegMs += MSXtiming_wallTimeMs() - timer;
+-            timer = MSXtiming_wallTimeMs();
+-            shiftSegWallQual(k, dt);
+-            wallShiftMs += MSXtiming_wallTimeMs() - timer;
+         }
++#endif
++        wallNewsegMs = MSXtiming_wallTimeMs() - timer;
++
++        timer = MSXtiming_wallTimeMs();
++#ifdef USE_OPENMP
++        nextActiveIndex = 0;
++#pragma omp parallel shared(nextActiveIndex)
++        {
++            int activeIndex, chunkEnd, chunkStart;
++            uint64_t workerChunks = 0, workerPipes = 0, workerOld = 0, workerNew = 0;
++            if (omp_get_thread_num() < WallShiftThreadCount)
++            {
++                double *workspace = WallShiftWorkspace +
++                    (size_t)omp_get_thread_num() * WallShiftWorkspaceStride;
++                while (TRUE)
++                {
++#pragma omp critical(msx_wall_chunk_queue)
++                    {
++                        chunkStart = nextActiveIndex;
++                        nextActiveIndex += chunkSize;
++                    }
++                    if (chunkStart >= activePipeCount) break;
++                    workerChunks++;
++                    chunkEnd = MIN(chunkStart + chunkSize, activePipeCount);
++                    for (activeIndex=chunkStart; activeIndex<chunkEnd; activeIndex++)
++                    {
++                        int pipeIndex = ActiveWallPipes[activeIndex];
++                        if (MSXmechanismStats_isEnabled())
++                        {
++                            workerPipes++;
++                            workerOld += ActiveWallOldSegments[activeIndex];
++                            workerNew += ActiveWallNewSegments[activeIndex];
++                        }
++                        shiftSegWallQual(pipeIndex, dt, workspace);
++                    }
++                }
++                if (MSXmechanismStats_isEnabled())
++                    MSXmechanismStats_recordWorker(omp_get_thread_num(), workerChunks,
++                        workerPipes, workerOld, workerNew);
++            }
++        }
++#else
++        for (k=1; k<=MSX.Nobjects[LINK]; k++)
++        {
++            if ( MSX.NewSeg[k] == NULL ||
++                 MSX.Link[k].len == 0.0 || MSX.Q[k] == 0.0 ) continue;
++            shiftSegWallQual(k, dt, MSX.C1);
++        }
++#endif
++        wallShiftMs = MSXtiming_wallTimeMs() - timer;
++        if (MSXmechanismStats_isEnabled())
++            MSXmechanismStats_endStep(WallShiftThreadCount, chunkSize,
++                UseFixedWallShiftChunk64 ? (activePipeCount + 63) / 64 : targetChunkCount,
++                UseFixedWallShiftChunk64, TRUE);
+     }
+ 
+     elapsedMs = MSXtiming_wallTimeMs() - advectStartMs;
+@@ -942,6 +1127,29 @@ void advectSegs(double dt)
+ 
+ //=============================================================================
+ 
++static void getWallRemapSegmentCounts(int k, double dt, uint64_t *oldSegments,
++                                      uint64_t *newSegments)
++{
++    Pseg seg;
++    double v, vin, vstart;
++    *oldSegments = 0;
++    *newSegments = 0;
++    for (seg = MSX.LastSeg[k]; seg != NULL; seg = seg->next)
++        if (seg->v > 0.0) (*oldSegments)++;
++    v = LINKVOL(k);
++    vin = ABS(MSX.Q[k]) * dt;
++    if (vin > v) vin = v;
++    vstart = vin;
++    for (seg = MSX.LastSeg[k]; seg != NULL; seg = seg->next)
++    {
++        if (vstart >= v) break;
++        if (seg->v > 0.0) (*newSegments)++;
++        vstart += seg->v;
++    }
++}
++
++//=============================================================================
++
+ void getNewSegWallQual(int k, double dt, Pseg newseg)
+ /*
+ **  Purpose:
+@@ -1018,7 +1226,7 @@ void getNewSegWallQual(int k, double dt, Pseg newseg)
+ 
+ //=============================================================================
+ 
+-void shiftSegWallQual(int k, double dt)
++void shiftSegWallQual(int k, double dt, double *workspace)
+ /*
+ **  Purpose:
+ **    recomputes wall species concentrations in segments that remain
+@@ -1027,11 +1235,14 @@ void shiftSegWallQual(int k, double dt)
+ **  Input:
+ **    k = link index
+ **    dt = current WQ time step (sec)
++**    workspace = private species concentration workspace
+ */
+ {
+-    Pseg  seg1, seg2;
++    Pseg  seg1, seg2, scanSeg;
+     int   m;
+-    double v, vin, vstart, vend, vcur, vsum;
++    double v, vin, vstart, vend;
++    double scanStart, seg2Start, seg2End;
++    double overlapStart, overlapEnd, overlap;
+ 
+ // --- find volume of water displaced in pipe
+ 
+@@ -1042,6 +1253,8 @@ void shiftSegWallQual(int k, double dt)
+ // --- set future start position (measured by pipe volume) of original last segment
+ 
+     vstart = vin;
++    scanSeg = MSX.LastSeg[k];
++    scanStart = 0.0;
+ 
+ // --- examine each segment, from upstream to downstream
+ 
+@@ -1053,31 +1266,58 @@ void shiftSegWallQual(int k, double dt)
+         //     so no need to track wall concentration of this segment
+         if (vstart >= v) break;   //2020 moved up
+         
+-        for (m = 1; m <= MSX.Nobjects[SPECIES]; m++) MSX.C1[m] = 0.0;
++        for (m = 1; m <= MSX.Nobjects[SPECIES]; m++) workspace[m] = 0.0;
+ 
+     // --- find the future end position of this segment
+ 
+         vend = vstart + seg1->v;   //
+         if (vend > v) vend = v;
+-        vcur = vstart;
+-        vsum = 0;
+ 
+-    // --- find volume taken up by the segment after it moves down the pipe
++    // --- advance to the first old segment that can overlap this new segment
++
++        while (scanSeg != NULL)
++        {
++            if (scanSeg->v == 0.0)
++            {
++                scanSeg = scanSeg->next;
++                continue;
++            }
++            seg2End = scanStart + scanSeg->v;
++            if (seg2End >= vstart) break;
++            scanStart = seg2End;
++            scanSeg = scanSeg->next;
++        }
++
++    // --- accumulate wall species mass over old segments that overlap the
++    //     moved segment interval [vstart, vend]
+ 
+-        for (seg2 = MSX.LastSeg[k]; seg2 != NULL; seg2 = seg2->next)
++        seg2 = scanSeg;
++        seg2Start = scanStart;
++        while (seg2 != NULL && seg2Start < vend)
+         {
+-            if ( seg2->v == 0.0 ) continue;
+-            vsum += seg2->v;
+-            if ( vsum >= vstart && vsum <= vend )  //DS end of seg2 is between vstart and vend 
++            if (seg2->v == 0.0)
++            {
++                seg2 = seg2->next;
++                continue;
++            }
++
++            seg2End = seg2Start + seg2->v;
++            overlapStart = (vstart > seg2Start) ? vstart : seg2Start;
++            overlapEnd = (vend < seg2End) ? vend : seg2End;
++            overlap = overlapEnd - overlapStart;
++
++            if (overlap > 0.0)
+             {
+                 for (m = 1; m <= MSX.Nobjects[SPECIES]; m++)
+                 {
+                     if ( MSX.Species[m].type == WALL )
+-                        MSX.C1[m] += (vsum - vcur) * seg2->c[m];
++                        workspace[m] += overlap * seg2->c[m];
+                 }
+-                vcur = vsum;
+             }
+-            if ( vsum >= vend ) break;  //DS of seg2 is at DS of vend 
++
++            seg2Start = seg2End;
++            if (seg2End >= vend) break;
++            seg2 = seg2->next;
+         }
+ 
+     // --- update the wall species concentrations in the segment
+@@ -1085,8 +1325,7 @@ void shiftSegWallQual(int k, double dt)
+         for (m = 1; m <= MSX.Nobjects[SPECIES]; m++)
+         {
+             if ( MSX.Species[m].type != WALL ) continue;
+-            if (seg2 != NULL) MSX.C1[m] += (vend - vcur) * seg2->c[m]; //only part of seg2
+-            seg1->c[m] = MSX.C1[m] / (vend - vstart);
++            seg1->c[m] = workspace[m] / (vend - vstart);
+             if ( seg1->c[m] < 0.0 ) seg1->c[m] = 0.0;
+         }
+ 
+diff --git a/src/solver/msxtiming.c b/src/solver/msxtiming.c
+index 6bc7932..2688480 100644
+--- a/src/solver/msxtiming.c
++++ b/src/solver/msxtiming.c
+@@ -1,6 +1,5 @@
+ #include <stdio.h>
+ #include <string.h>
+-#include <stdlib.h>
+ 
+ #ifdef _WIN32
+ #define WIN32_LEAN_AND_MEAN
+@@ -20,68 +19,13 @@ extern MSXproject MSX;
+ 
+ static FILE *TimingFile = NULL;
+ static FILE *SegmentStatsFile = NULL;
+-#define DATASET_BUFFER_MAX (64u * 1024u * 1024u)
+-static char *StepDatasetBuffer = NULL;
+-static size_t StepDatasetLength = 0;
+-static size_t StepDatasetCapacity = 0;
+-static int StepDatasetFailed = 0;
+-static int DatasetWorkloadCapture = 0;
+ static long long StepCount = 0;
+ static long long SegmentStatsStepCount = 0;
+ static int PipeLoopActive = 0;
+ static double StepStartMs = 0.0;
+ static double SegmentStatsOverheadMs = 0.0;
+-static int DatasetEnabled = 0;
+-static int PendingActivePipes = 0;
+-static long long PendingTotalSegments = 0;
+-static char DatasetVariant[64] = "unknown";
+-static char DatasetSourceTree[128] = "unknown";
+-static char DatasetRunId[128] = "unknown";
+ static MSXTiming TotalTiming;
+ 
+-static int appendDatasetText(const char *text, size_t length)
+-{
+-    size_t required, capacity;
+-    char *buffer;
+-    if (!DatasetEnabled || StepDatasetFailed) return 0;
+-    if (length > DATASET_BUFFER_MAX || StepDatasetLength > DATASET_BUFFER_MAX - length)
+-    {
+-        StepDatasetFailed = 1;
+-        return 0;
+-    }
+-    required = StepDatasetLength + length;
+-    if (required > StepDatasetCapacity)
+-    {
+-        capacity = StepDatasetCapacity ? StepDatasetCapacity : 4096u;
+-        while (capacity < required)
+-        {
+-            if (capacity > DATASET_BUFFER_MAX / 2u) { capacity = DATASET_BUFFER_MAX; break; }
+-            capacity *= 2u;
+-        }
+-        if (capacity < required || capacity > DATASET_BUFFER_MAX)
+-        {
+-            StepDatasetFailed = 1;
+-            return 0;
+-        }
+-        buffer = (char *)realloc(StepDatasetBuffer, capacity);
+-        if (!buffer)
+-        {
+-            StepDatasetFailed = 1;
+-            return 0;
+-        }
+-        StepDatasetBuffer = buffer;
+-        StepDatasetCapacity = capacity;
+-    }
+-    memcpy(StepDatasetBuffer + StepDatasetLength, text, length);
+-    StepDatasetLength = required;
+-    return 1;
+-}
+-
+-static int appendDatasetLine(const char *line)
+-{
+-    return appendDatasetText(line, strlen(line));
+-}
+-
+ double MSXtiming_wallTimeMs(void)
+ {
+ #ifdef _WIN32
+@@ -98,18 +42,10 @@ double MSXtiming_wallTimeMs(void)
+ 
+ int MSXtiming_open(void)
+ {
+-    const char *enabled;
+-    const char *value;
+     MSXtiming_close();
+     StepCount = 0;
+     SegmentStatsStepCount = 0;
+     SegmentStatsOverheadMs = 0.0;
+-    StepDatasetLength = 0;
+-    StepDatasetCapacity = 0;
+-    StepDatasetFailed = 0;
+-    free(StepDatasetBuffer);
+-    StepDatasetBuffer = NULL;
+-    DatasetWorkloadCapture = 0;
+     memset(&TotalTiming, 0, sizeof(TotalTiming));
+     TimingFile = fopen("msx_timing.csv", "wt");
+     if (!TimingFile) return ERR_IO_OUT_FILE;
+@@ -120,18 +56,6 @@ int MSXtiming_open(void)
+         TimingFile = NULL;
+         return ERR_IO_OUT_FILE;
+     }
+-    enabled = getenv("MSX_TIME_STEP_DATASET");
+-    DatasetEnabled = enabled && strcmp(enabled, "1") == 0;
+-    if (DatasetEnabled)
+-    {
+-        value = getenv("MSX_TIME_STEP_VARIANT");
+-        if (value) { strncpy(DatasetVariant, value, sizeof(DatasetVariant)-1); DatasetVariant[sizeof(DatasetVariant)-1] = '\0'; }
+-        value = getenv("MSX_TIME_STEP_SOURCE_TREE");
+-        if (value) { strncpy(DatasetSourceTree, value, sizeof(DatasetSourceTree)-1); DatasetSourceTree[sizeof(DatasetSourceTree)-1] = '\0'; }
+-        value = getenv("MSX_TIME_STEP_RUN_ID");
+-        if (value) { strncpy(DatasetRunId, value, sizeof(DatasetRunId)-1); DatasetRunId[sizeof(DatasetRunId)-1] = '\0'; }
+-        DatasetWorkloadCapture = getenv("MSX_MECHANISM_STATS") && strcmp(getenv("MSX_MECHANISM_STATS"), "1") == 0;
+-    }
+     fprintf(TimingFile,
+         "record,step_count,sim_time_sec,full_coupling,equil_time_embedded,total_ms,react_ms,advect_ms,"
+         "advect_skip_overhead_ms,advect_newseg_ms,advect_wall_newseg_ms,advect_wall_shift_ms,"
+@@ -140,10 +64,6 @@ int MSXtiming_open(void)
+     fprintf(SegmentStatsFile,
+         "record,quality_step,sim_time_sec,active_pipe_count,active_chunks_64,total_segment_count,"
+         "mean_segments_per_active_pipe,max_segments_per_active_pipe,max_mean_ratio,stats_overhead_ms\n");
+-    if (DatasetEnabled)
+-        appendDatasetLine(
+-            "record,step_index,sim_time_sec,error_code,total_ms,advect_ms,advect_wall_newseg_ms,"
+-            "advect_wall_shift_ms,active_pipe_count,total_segment_count,variant,source_tree,run_id,workload_mode\n");
+     return 0;
+ }
+ 
+@@ -208,21 +128,6 @@ void MSXtiming_close(void)
+         fclose(SegmentStatsFile);
+     }
+     SegmentStatsFile = NULL;
+-    if (DatasetEnabled && !StepDatasetFailed && StepDatasetBuffer)
+-    {
+-        FILE *datasetFile = fopen("msx_time_step_workload.csv", "wt");
+-        if (datasetFile)
+-        {
+-            fwrite(StepDatasetBuffer, 1, StepDatasetLength, datasetFile);
+-            fclose(datasetFile);
+-        }
+-    }
+-    free(StepDatasetBuffer);
+-    StepDatasetBuffer = NULL;
+-    StepDatasetLength = StepDatasetCapacity = 0;
+-    StepDatasetFailed = 0;
+-    DatasetWorkloadCapture = 0;
+-    DatasetEnabled = 0;
+ }
+ 
+ void MSXtiming_recordSegments(double simTimeSec)
+@@ -232,7 +137,7 @@ void MSXtiming_recordSegments(double simTimeSec)
+     double startMs = MSXtiming_wallTimeMs();
+     Pseg seg;
+ 
+-    if (!SegmentStatsFile && !DatasetEnabled) return;
++    if (!SegmentStatsFile) return;
+     for (k = 1; k <= MSX.Nobjects[LINK]; k++)
+     {
+         int segmentCount = 0;
+@@ -243,8 +148,6 @@ void MSXtiming_recordSegments(double simTimeSec)
+         if (segmentCount > maxSegments) maxSegments = segmentCount;
+     }
+     SegmentStatsStepCount++;
+-    PendingActivePipes = activePipes;
+-    PendingTotalSegments = totalSegments;
+     {
+         double meanSegments = activePipes > 0 ? (double)totalSegments / activePipes : 0.0;
+         double maxMeanRatio = meanSegments > 0.0 ? maxSegments / meanSegments : 0.0;
+@@ -264,8 +167,6 @@ void MSXtiming_beginStep(double simTimeSec)
+     t->sim_time_sec = simTimeSec;
+     t->full_coupling = (MSX.Coupling == FULL_COUPLING);
+     t->equil_time_embedded = t->full_coupling;
+-    t->active_pipe_count = PendingActivePipes;
+-    t->total_segment_count = PendingTotalSegments;
+     StepStartMs = MSXtiming_wallTimeMs();
+ }
+ 
+@@ -274,19 +175,6 @@ void MSXtiming_endStep(int errorCode)
+     MSXTiming *t = &MSX.TimingRecord;
+     t->total_ms = MSXtiming_wallTimeMs() - StepStartMs;
+     t->error_code = errorCode;
+-    if (DatasetEnabled)
+-    {
+-        char line[1024];
+-        int length = snprintf(line, sizeof(line),
+-            "STEP,%lld,%.6f,%d,%.9f,%.9f,%.9f,%.9f,%d,%lld,%s,%s,%s,%s\n",
+-            t->step_count, t->sim_time_sec, t->error_code, t->total_ms,
+-            t->advect_ms, t->advect_wall_newseg_ms, t->advect_wall_shift_ms,
+-            t->active_pipe_count, t->total_segment_count, DatasetVariant,
+-            DatasetSourceTree, DatasetRunId,
+-            DatasetWorkloadCapture ? "workload_capture" : "runtime_only");
+-        if (length < 0 || (size_t)length >= sizeof(line)) StepDatasetFailed = 1;
+-        else appendDatasetLine(line);
+-    }
+     TotalTiming.step_count = StepCount;
+     TotalTiming.sim_time_sec = t->sim_time_sec;
+     TotalTiming.full_coupling |= t->full_coupling;
+diff --git a/src/solver/msxtypes.h b/src/solver/msxtypes.h
+index 00ffac2..0056d4c 100644
+--- a/src/solver/msxtypes.h
++++ b/src/solver/msxtypes.h
+@@ -431,8 +431,6 @@ typedef struct                         // Aggregated CPU timing record
+     double pipe_equilnewton_work_ms;
+     double pipe_formula_work_ms;
+     double pipe_massbalance_work_ms;
+-    int active_pipe_count;
+-    long long total_segment_count;
+     int error_code;
+ } MSXTiming;
+ 

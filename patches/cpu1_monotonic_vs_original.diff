@@ -1,0 +1,569 @@
+diff --git a/src/run/msxmain.c b/src/run/msxmain.c
+index a403b25..7aeec34 100644
+--- a/src/run/msxmain.c
++++ b/src/run/msxmain.c
+@@ -91,8 +91,8 @@ static void finalize_timing_csv(
+         total, startup_ms, epanet_open_ms, msx_open_ms, hydraulics_ms,
+         initialization_ms, quality_step_ms, report_ms, binary_write_ms,
+         cleanup_ms, process_total_ms);
+-    fprintf(f, "UNIT,count,s,flag,flag,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,code,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms\n");
+-    fprintf(f, "TITLE,水质输运子步累计数,最终模拟时间秒,是否采用全耦合,平衡计算是否嵌入ODE,输运子步累计墙钟时间,React总墙钟时间,Advect阶段墙钟时间,Advect跳过和循环固定开销,Advect新入口segment分配时间,Advect新入口WALL浓度计算时间,Advect已有segment WALL平移更新时间,Mix阶段墙钟时间,Release阶段墙钟时间,Disperse阶段墙钟时间,React管段RATE容差准备时间,React管段循环墙钟时间,React水池RATE容差准备时间,React水池循环墙钟时间,React错误检查时间,React无法归类剩余时间,首个错误码,程序入口至EPANET打开前,EPANET输入打开,MSX输入打开,水力计算及结果保存,MSX水质初始化,全部MSXstep调用,MSX报告生成,二进制结果写盘,MSX和EPANET清理,程序入口至清理完成\n");
++    fprintf(f, "UNIT,count,s,flag,flag,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms,code,ms,ms,ms,ms,ms,ms,ms,ms,ms,ms\n");
++    fprintf(f, "TITLE,水质输运子步累计数,最终模拟时间秒,是否采用全耦合,平衡计算是否嵌入ODE,输运子步累计墙钟时间,React总墙钟时间,Advect阶段墙钟时间,Advect跳过和循环固定开销,Advect新入口segment分配时间,Advect新入口WALL浓度计算时间,Advect已有segment WALL平移更新时间,Mix阶段墙钟时间,Release阶段墙钟时间,Disperse阶段墙钟时间,dispersion_pipe墙钟时间,solve_nodequal墙钟时间,segqual_update墙钟时间,React管段RATE容差准备时间,React管段循环墙钟时间,React水池RATE容差准备时间,React水池循环墙钟时间,React错误检查时间,React无法归类剩余时间,首个错误码,程序入口至EPANET打开前,EPANET输入打开,MSX输入打开,水力计算及结果保存,MSX水质初始化,全部MSXstep调用,MSX报告生成,二进制结果写盘,MSX和EPANET清理,程序入口至清理完成\n");
+ #if 0
+     fprintf(f, "TITLE,水质输运子步累计数,最终模拟时间_秒,是否采用全耦合,平衡计算是否嵌入ODE,输运子步累计墙钟时间,React总墙钟时间,Advect阶段墙钟时间,Mix阶段墙钟时间,Release阶段墙钟时间,Disperse阶段墙钟时间,React管段RATE容差准备时间,React管段并行循环墙钟时间,React水池RATE容差准备时间,React水池循环墙钟时间,React错误检查时间,React无法归类剩余时间,首个错误码,程序入口至EPANET打开前,EPANET输入打开,MSX输入打开,水力计算及结果保存,MSX水质初始化,全部MSXstep调用,MSX报告生成,二进制结果写盘,MSX和EPANET清理,程序入口至清理完成\n");
+ #endif
+diff --git a/src/solver/msxmechanismstats.c b/src/solver/msxmechanismstats.c
+new file mode 100644
+index 0000000..ce906b6
+--- /dev/null
++++ b/src/solver/msxmechanismstats.c
+@@ -0,0 +1,166 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++#include <math.h>
++#include "msxmechanismstats.h"
++
++static int Enabled = 0, LinkCount = 0, MaxThreads = 0, Step = 0;
++static FILE *StepFile = NULL, *ThreadFile = NULL;
++static uint64_t TotalOld, TotalNew, WorkQuadratic, WorkLinear, ActivePipes, MaxNew;
++static uint64_t OriginalCandidates, OriginalComparisons, Stage1OldSegments;
++static uint64_t Stage1NewSegments, OverlapPairs, WallScalarAccumulations, Stage1UsefulWork;
++static uint64_t WallSpeciesCount;
++static int CounterOverflow = 0, InputInvalid = 0;
++static long double SumNewSquared;
++static uint64_t *NewByPipe = NULL, *WorkerChunks = NULL, *WorkerPipes = NULL;
++static uint64_t *WorkerOld = NULL, *WorkerNew = NULL;
++
++static int compareUint64(const void *a, const void *b)
++{
++    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
++    return (x > y) - (x < y);
++}
++
++void MSXmechanismStats_open(int linkCount, int maxThreads)
++{
++    const char *enabled = getenv("MSX_MECHANISM_STATS");
++    Enabled = (enabled != NULL && strcmp(enabled, "1") == 0);
++    if (!Enabled) return;
++    LinkCount = linkCount;
++    MaxThreads = maxThreads < 1 ? 1 : maxThreads;
++    NewByPipe = (uint64_t *)calloc((size_t)LinkCount + 1, sizeof(uint64_t));
++    WorkerChunks = (uint64_t *)calloc((size_t)MaxThreads, sizeof(uint64_t));
++    WorkerPipes = (uint64_t *)calloc((size_t)MaxThreads, sizeof(uint64_t));
++    WorkerOld = (uint64_t *)calloc((size_t)MaxThreads, sizeof(uint64_t));
++    WorkerNew = (uint64_t *)calloc((size_t)MaxThreads, sizeof(uint64_t));
++    StepFile = fopen("msx_mechanism_step_stats.csv", "w");
++    ThreadFile = fopen("msx_mechanism_thread_stats.csv", "w");
++    if (!NewByPipe || !WorkerChunks || !WorkerPipes || !WorkerOld || !WorkerNew ||
++        !StepFile || !ThreadFile)
++    {
++        MSXmechanismStats_close();
++        return;
++    }
++    fprintf(StepFile, "step_index,active_pipe_count,total_old_segments,total_new_segments,work_quadratic,work_linear,original_restart_candidates,original_restart_comparisons,stage1_old_segments,stage1_new_segments,overlap_pairs,wall_species_count,wall_scalar_accumulations,stage1_useful_work,mean_new_segments_per_active_pipe,nnew_cv,p95_new_segments_per_active_pipe,max_new_segments_per_active_pipe,longest_pipe_new_segment_share,wall_shift_threads,chunk_size,target_chunk_count,chunk_mode,counter_overflow,input_invalid\n");
++    fprintf(ThreadFile, "step_index,thread_id,active,chunk_count,pipe_count,old_segments,new_segments,new_segment_share\n");
++}
++
++void MSXmechanismStats_close(void)
++{
++    if (StepFile) fclose(StepFile);
++    if (ThreadFile) fclose(ThreadFile);
++    StepFile = ThreadFile = NULL;
++    free(NewByPipe); free(WorkerChunks); free(WorkerPipes); free(WorkerOld); free(WorkerNew);
++    NewByPipe = WorkerChunks = WorkerPipes = WorkerOld = WorkerNew = NULL;
++    Enabled = 0;
++}
++
++int MSXmechanismStats_isEnabled(void) { return Enabled; }
++
++void MSXmechanismStats_markInvalidInput(void)
++{
++    if (Enabled) InputInvalid = 1;
++}
++
++void MSXmechanismStats_beginStep(void)
++{
++    if (!Enabled) return;
++    TotalOld = TotalNew = WorkQuadratic = WorkLinear = ActivePipes = MaxNew = 0;
++    OriginalCandidates = OriginalComparisons = Stage1OldSegments = 0;
++    Stage1NewSegments = OverlapPairs = WallScalarAccumulations = Stage1UsefulWork = 0;
++    WallSpeciesCount = 0;
++    CounterOverflow = InputInvalid = 0;
++    SumNewSquared = 0.0;
++    memset(NewByPipe, 0, ((size_t)LinkCount + 1) * sizeof(uint64_t));
++    memset(WorkerChunks, 0, (size_t)MaxThreads * sizeof(uint64_t));
++    memset(WorkerPipes, 0, (size_t)MaxThreads * sizeof(uint64_t));
++    memset(WorkerOld, 0, (size_t)MaxThreads * sizeof(uint64_t));
++    memset(WorkerNew, 0, (size_t)MaxThreads * sizeof(uint64_t));
++}
++
++static void addChecked(uint64_t *target, uint64_t value)
++{
++    if (UINT64_MAX - *target < value) CounterOverflow = 1;
++    else *target += value;
++}
++
++void MSXmechanismStats_recordPipe(uint64_t oldSegments, uint64_t newSegments,
++    uint64_t originalCandidates, uint64_t originalComparisons,
++    uint64_t stage1OldSegments, uint64_t stage1NewSegments,
++    uint64_t overlapPairs, uint64_t wallSpecies)
++{
++    if (!Enabled || ActivePipes >= (uint64_t)LinkCount) return;
++    NewByPipe[ActivePipes++] = newSegments;
++    addChecked(&TotalOld, oldSegments); addChecked(&TotalNew, newSegments);
++    SumNewSquared += (long double)newSegments * (long double)newSegments;
++    if (newSegments != 0 && oldSegments > UINT64_MAX / newSegments) CounterOverflow = 1;
++    else addChecked(&WorkQuadratic, oldSegments * newSegments);
++    if (UINT64_MAX - oldSegments < newSegments) CounterOverflow = 1;
++    else addChecked(&WorkLinear, oldSegments + newSegments);
++    addChecked(&OriginalCandidates, originalCandidates);
++    addChecked(&OriginalComparisons, originalComparisons);
++    addChecked(&Stage1OldSegments, stage1OldSegments);
++    addChecked(&Stage1NewSegments, stage1NewSegments);
++    addChecked(&OverlapPairs, overlapPairs);
++    if (WallSpeciesCount == 0) WallSpeciesCount = wallSpecies;
++    else if (WallSpeciesCount != wallSpecies) InputInvalid = 1;
++    if (wallSpecies != 0 && overlapPairs > UINT64_MAX / wallSpecies) CounterOverflow = 1;
++    else addChecked(&WallScalarAccumulations, overlapPairs * wallSpecies);
++    if (UINT64_MAX - stage1OldSegments < stage1NewSegments ||
++        UINT64_MAX - stage1OldSegments - stage1NewSegments < overlapPairs * wallSpecies)
++        CounterOverflow = 1;
++    else addChecked(&Stage1UsefulWork, stage1OldSegments + stage1NewSegments + overlapPairs * wallSpecies);
++    if (newSegments > MaxNew) MaxNew = newSegments;
++}
++
++void MSXmechanismStats_recordWorker(int threadId, uint64_t chunkCount,
++    uint64_t pipeCount, uint64_t oldSegments, uint64_t newSegments)
++{
++    if (!Enabled || threadId < 0 || threadId >= MaxThreads) return;
++    WorkerChunks[threadId] = chunkCount; WorkerPipes[threadId] = pipeCount;
++    WorkerOld[threadId] = oldSegments; WorkerNew[threadId] = newSegments;
++}
++
++void MSXmechanismStats_endStep(int wallThreads, int chunkSize,
++    int targetChunkCount, int fixed64, int emitWorkerRows)
++{
++    uint64_t p95 = 0;
++    double mean = 0.0, cv = 0.0;
++    int i;
++    if (!Enabled) return;
++    if (ActivePipes > 0)
++    {
++        uint64_t rank = (95 * ActivePipes + 99) / 100;
++        qsort(NewByPipe, (size_t)ActivePipes, sizeof(uint64_t), compareUint64);
++        p95 = NewByPipe[rank - 1];
++        mean = (double)TotalNew / ActivePipes;
++        if (mean > 0.0)
++        {
++            double variance = (double)(SumNewSquared / ActivePipes) - mean * mean;
++            if (variance < 0.0) variance = 0.0;
++            cv = sqrt(variance) / mean;
++        }
++    }
++    fprintf(StepFile, "%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.9g,%.9g,%llu,%llu,%.9g,%d,%d,%d,%s,%d,%d\n",
++        Step++, (unsigned long long)ActivePipes, (unsigned long long)TotalOld,
++        (unsigned long long)TotalNew, (unsigned long long)WorkQuadratic,
++        (unsigned long long)WorkLinear, (unsigned long long)OriginalCandidates,
++        (unsigned long long)OriginalComparisons, (unsigned long long)Stage1OldSegments,
++        (unsigned long long)Stage1NewSegments, (unsigned long long)OverlapPairs,
++        (unsigned long long)WallSpeciesCount,
++        (unsigned long long)WallScalarAccumulations, (unsigned long long)Stage1UsefulWork,
++        mean, cv,
++        (unsigned long long)p95, (unsigned long long)MaxNew,
++        TotalNew ? (double)MaxNew / TotalNew : 0.0, wallThreads, chunkSize,
++        targetChunkCount, fixed64 ? "fixed64" : "adaptive", CounterOverflow, InputInvalid);
++    if (emitWorkerRows)
++    {
++        for (i=0; i<wallThreads && i<MaxThreads; i++)
++            fprintf(ThreadFile, "%d,%d,%d,%llu,%llu,%llu,%llu,%.9g\n", Step-1, i,
++                WorkerPipes[i] > 0 ? 1 : 0, (unsigned long long)WorkerChunks[i],
++                (unsigned long long)WorkerPipes[i], (unsigned long long)WorkerOld[i],
++                (unsigned long long)WorkerNew[i], TotalNew ? (double)WorkerNew[i] / TotalNew : 0.0);
++    }
++    fflush(StepFile); fflush(ThreadFile);
++}
+diff --git a/src/solver/msxmechanismstats.h b/src/solver/msxmechanismstats.h
+new file mode 100644
+index 0000000..5f142c1
+--- /dev/null
++++ b/src/solver/msxmechanismstats.h
+@@ -0,0 +1,20 @@
++#ifndef MSXMECHANISMSTATS_H
++#define MSXMECHANISMSTATS_H
++
++#include <stdint.h>
++
++void MSXmechanismStats_open(int linkCount, int maxThreads);
++void MSXmechanismStats_close(void);
++int MSXmechanismStats_isEnabled(void);
++void MSXmechanismStats_markInvalidInput(void);
++void MSXmechanismStats_beginStep(void);
++void MSXmechanismStats_recordPipe(uint64_t oldSegments, uint64_t newSegments,
++    uint64_t originalCandidates, uint64_t originalComparisons,
++    uint64_t stage1OldSegments, uint64_t stage1NewSegments,
++    uint64_t overlapPairs, uint64_t wallSpecies);
++void MSXmechanismStats_recordWorker(int threadId, uint64_t chunkCount,
++    uint64_t pipeCount, uint64_t oldSegments, uint64_t newSegments);
++void MSXmechanismStats_endStep(int wallThreads, int chunkSize,
++    int targetChunkCount, int fixed64, int emitWorkerRows);
++
++#endif
+diff --git a/src/solver/msxqual.c b/src/solver/msxqual.c
+index 70366c8..0aac7c8 100644
+--- a/src/solver/msxqual.c
++++ b/src/solver/msxqual.c
+@@ -13,12 +13,14 @@
+ #include <string.h>
+ #include <math.h>
+ #include <stdlib.h>
++#include <stdint.h>
+ 
+ #include "msxtypes.h"
+ //#include "mempool.h"
+ #include "msxutils.h"
+ #include "dispersion.h"
+ #include "msxtiming.h"
++#include "msxmechanismstats.h"
+ 
+ // Macros to identify upstream & downstream nodes of a link
+ // under the current flow and to compute link volume
+@@ -91,6 +93,14 @@ static int    flowdirchanged(void);
+ static void   advectSegs(double dt);
+ static void   getNewSegWallQual(int k, double dt, Pseg seg);
+ static void   shiftSegWallQual(int k, double dt);
++static void   getWallRemapSegmentCounts(int k, double dt, uint64_t *oldSegments,
++                                      uint64_t *newSegments,
++                                      uint64_t *originalCandidates,
++                                      uint64_t *originalComparisons,
++                                      uint64_t *stage1OldSegments,
++                                      uint64_t *stage1NewSegments,
++                                      uint64_t *overlapPairs,
++                                      uint64_t *wallSpecies);
+ static void   sourceInput(int n, double vout, double dt);
+ static void   addSource(int n, Psource source, double v, double dt);
+ static double getSourceQual(Psource source);
+@@ -206,6 +216,7 @@ int  MSXqual_open()
+     {
+         if ( MSX.Species[n].type == WALL ) MSX.HasWallSpecies = TRUE;
+     }
++    MSXmechanismStats_open(MSX.Nobjects[LINK], 1);
+     if ( !errcode ) MSX.QualityOpened = TRUE;
+     return(errcode);
+ }
+@@ -553,6 +564,7 @@ int MSXqual_close()
+     if (!MSX.ProjectOpened) return 0;
+     MSXchem_close();
+     MSXtiming_close();
++    MSXmechanismStats_close();
+ 
+     FREE(MSX.C1);
+     FREE(MSX.FirstSeg);
+@@ -898,7 +910,10 @@ void advectSegs(double dt)
+ 
+     advectStartMs = MSXtiming_wallTimeMs();
+ 
+-// --- examine each link
++    if (MSX.HasWallSpecies && MSXmechanismStats_isEnabled())
++        MSXmechanismStats_beginStep();
++
++    // --- examine each link
+ 
+     for (k=1; k<=MSX.Nobjects[LINK]; k++)
+     {
+@@ -923,6 +938,17 @@ void advectSegs(double dt)
+ 
+         if ( MSX.HasWallSpecies )
+         {
++            if (MSXmechanismStats_isEnabled())
++            {
++                uint64_t oldSegments, newSegments, originalCandidates, originalComparisons;
++                uint64_t stage1OldSegments, stage1NewSegments, overlapPairs, wallSpecies;
++                getWallRemapSegmentCounts(k, dt, &oldSegments, &newSegments,
++                    &originalCandidates, &originalComparisons, &stage1OldSegments,
++                    &stage1NewSegments, &overlapPairs, &wallSpecies);
++                MSXmechanismStats_recordPipe(oldSegments, newSegments,
++                    originalCandidates, originalComparisons, stage1OldSegments,
++                    stage1NewSegments, overlapPairs, wallSpecies);
++            }
+             timer = MSXtiming_wallTimeMs();
+             getNewSegWallQual(k, dt, MSX.NewSeg[k]);
+             wallNewsegMs += MSXtiming_wallTimeMs() - timer;
+@@ -938,6 +964,90 @@ void advectSegs(double dt)
+     MSX.TimingRecord.advect_wall_newseg_ms += wallNewsegMs;
+     MSX.TimingRecord.advect_wall_shift_ms += wallShiftMs;
+     if (elapsedMs > knownMs) MSX.TimingRecord.advect_skip_overhead_ms += elapsedMs - knownMs;
++    if (MSX.HasWallSpecies && MSXmechanismStats_isEnabled())
++        MSXmechanismStats_endStep(1, 0, 0, FALSE, FALSE);
++}
++
++//=============================================================================
++
++static void getWallRemapSegmentCounts(int k, double dt, uint64_t *oldSegments,
++                                      uint64_t *newSegments,
++                                      uint64_t *originalCandidates,
++                                      uint64_t *originalComparisons,
++                                      uint64_t *stage1OldSegments,
++                                      uint64_t *stage1NewSegments,
++                                      uint64_t *overlapPairs,
++                                      uint64_t *wallSpecies)
++/*
++**  Purpose:
++**    Counts positive-volume old and surviving segment intervals used by the
++**    wall-concentration remapping. It is observational and does not modify
++**    segment state.
++*/
++{
++    Pseg seg, seg1, seg2;
++    double v, vin, vstart, vend, seg2Start, seg2End;
++    double overlapStart, overlapEnd, overlap;
++    int m;
++
++    *oldSegments = 0;
++    *newSegments = 0;
++    *originalCandidates = 0;
++    *originalComparisons = 0;
++    *stage1OldSegments = 0;
++    *stage1NewSegments = 0;
++    *overlapPairs = 0;
++    *wallSpecies = 0;
++    if (!isfinite(dt) || dt < 0.0 || !isfinite(MSX.Q[k]) || !isfinite(LINKVOL(k)) || LINKVOL(k) < 0.0)
++        MSXmechanismStats_markInvalidInput();
++    for (m = 1; m <= MSX.Nobjects[SPECIES]; m++)
++        if (MSX.Species[m].type == WALL) (*wallSpecies)++;
++    for (seg = MSX.LastSeg[k]; seg != NULL; seg = seg->next)
++    {
++        if (!isfinite(seg->v) || seg->v < 0.0)
++            MSXmechanismStats_markInvalidInput();
++        if (seg->v > 0.0) (*oldSegments)++;
++    }
++
++    v = LINKVOL(k);
++    vin = ABS(MSX.Q[k]) * dt;
++    if (vin > v) vin = v;
++    vstart = vin;
++    for (seg = MSX.LastSeg[k]; seg != NULL; seg = seg->next)
++    {
++        if (vstart >= v) break;
++        if (seg->v > 0.0) (*newSegments)++;
++        vstart += seg->v;
++    }
++    *stage1OldSegments = *oldSegments;
++    *stage1NewSegments = *newSegments;
++
++    /* Count the Original restart scan observationally. This loop reads only
++       segment geometry and never changes segment state or concentrations. */
++    vstart = vin;
++    for (seg1 = MSX.LastSeg[k]; seg1 != NULL; seg1 = seg1->next)
++    {
++        if (vstart >= v) break;
++        vend = vstart + seg1->v;
++        if (vend > v) vend = v;
++        /* Original restarts seg2 at LastSeg for every surviving seg1. */
++        seg2Start = 0.0;
++        for (seg2 = MSX.LastSeg[k]; seg2 != NULL; seg2 = seg2->next)
++        {
++            (*originalComparisons)++;
++            if (seg2->v == 0.0)
++                continue;
++            (*originalCandidates)++;
++            seg2End = seg2Start + seg2->v;
++            overlapStart = vstart > seg2Start ? vstart : seg2Start;
++            overlapEnd = vend < seg2End ? vend : seg2End;
++            overlap = overlapEnd - overlapStart;
++            if (overlap > 0.0) (*overlapPairs)++;
++            seg2Start = seg2End;
++            if (seg2End >= vend) break;
++        }
++        vstart = vend;
++    }
+ }
+ 
+ //=============================================================================
+@@ -1029,9 +1139,11 @@ void shiftSegWallQual(int k, double dt)
+ **    dt = current WQ time step (sec)
+ */
+ {
+-    Pseg  seg1, seg2;
++    Pseg  seg1, seg2, scanSeg;
+     int   m;
+-    double v, vin, vstart, vend, vcur, vsum;
++    double v, vin, vstart, vend;
++    double scanStart, seg2Start, seg2End;
++    double overlapStart, overlapEnd, overlap;
+ 
+ // --- find volume of water displaced in pipe
+ 
+@@ -1042,6 +1154,8 @@ void shiftSegWallQual(int k, double dt)
+ // --- set future start position (measured by pipe volume) of original last segment
+ 
+     vstart = vin;
++    scanSeg = MSX.LastSeg[k];
++    scanStart = 0.0;
+ 
+ // --- examine each segment, from upstream to downstream
+ 
+@@ -1059,25 +1173,52 @@ void shiftSegWallQual(int k, double dt)
+ 
+         vend = vstart + seg1->v;   //
+         if (vend > v) vend = v;
+-        vcur = vstart;
+-        vsum = 0;
+ 
+-    // --- find volume taken up by the segment after it moves down the pipe
++    // --- advance to the first old segment that can overlap this new segment
+ 
+-        for (seg2 = MSX.LastSeg[k]; seg2 != NULL; seg2 = seg2->next)
++        while (scanSeg != NULL)
++        {
++            if (scanSeg->v == 0.0)
++            {
++                scanSeg = scanSeg->next;
++                continue;
++            }
++            seg2End = scanStart + scanSeg->v;
++            if (seg2End >= vstart) break;
++            scanStart = seg2End;
++            scanSeg = scanSeg->next;
++        }
++
++    // --- accumulate wall species mass over old segments that overlap the
++    //     moved segment interval [vstart, vend]
++
++        seg2 = scanSeg;
++        seg2Start = scanStart;
++        while (seg2 != NULL && seg2Start < vend)
+         {
+-            if ( seg2->v == 0.0 ) continue;
+-            vsum += seg2->v;
+-            if ( vsum >= vstart && vsum <= vend )  //DS end of seg2 is between vstart and vend 
++            if (seg2->v == 0.0)
++            {
++                seg2 = seg2->next;
++                continue;
++            }
++
++            seg2End = seg2Start + seg2->v;
++            overlapStart = (vstart > seg2Start) ? vstart : seg2Start;
++            overlapEnd = (vend < seg2End) ? vend : seg2End;
++            overlap = overlapEnd - overlapStart;
++
++            if (overlap > 0.0)
+             {
+                 for (m = 1; m <= MSX.Nobjects[SPECIES]; m++)
+                 {
+                     if ( MSX.Species[m].type == WALL )
+-                        MSX.C1[m] += (vsum - vcur) * seg2->c[m];
++                        MSX.C1[m] += overlap * seg2->c[m];
+                 }
+-                vcur = vsum;
+             }
+-            if ( vsum >= vend ) break;  //DS of seg2 is at DS of vend 
++
++            seg2Start = seg2End;
++            if (seg2End >= vend) break;
++            seg2 = seg2->next;
+         }
+ 
+     // --- update the wall species concentrations in the segment
+@@ -1085,7 +1226,6 @@ void shiftSegWallQual(int k, double dt)
+         for (m = 1; m <= MSX.Nobjects[SPECIES]; m++)
+         {
+             if ( MSX.Species[m].type != WALL ) continue;
+-            if (seg2 != NULL) MSX.C1[m] += (vend - vcur) * seg2->c[m]; //only part of seg2
+             seg1->c[m] = MSX.C1[m] / (vend - vstart);
+             if ( seg1->c[m] < 0.0 ) seg1->c[m] = 0.0;
+         }
+@@ -1365,17 +1505,28 @@ void topological_transport(double dt)
+     //2. Compose the nodal equations
+     //3. Solve the matrix to update nodal concentration
+     //4. Update segment concentration
+-    timer = MSXtiming_wallTimeMs();
+-    for (int m = 1; m <= MSX.Nobjects[SPECIES]; m++)
++    if (MSX.DispersionFlag)
+     {
+-        if (MSX.Dispersion.md[m] > 0 || MSX.Dispersion.ld[m] > 0)
++        double disperseStartMs = MSXtiming_wallTimeMs();
++        for (int m = 1; m <= MSX.Nobjects[SPECIES]; m++)
+         {
+-            dispersion_pipe(m, dt);
+-            solve_nodequal(m, dt);
+-            segqual_update(m, dt);
++            if (MSX.Dispersion.md[m] > 0 || MSX.Dispersion.ld[m] > 0)
++            {
++                timer = MSXtiming_wallTimeMs();
++                dispersion_pipe(m, dt);
++                MSX.TimingRecord.dispersion_pipe_ms += MSXtiming_wallTimeMs() - timer;
++
++                timer = MSXtiming_wallTimeMs();
++                solve_nodequal(m, dt);
++                MSX.TimingRecord.solve_nodequal_ms += MSXtiming_wallTimeMs() - timer;
++
++                timer = MSXtiming_wallTimeMs();
++                segqual_update(m, dt);
++                MSX.TimingRecord.segqual_update_ms += MSXtiming_wallTimeMs() - timer;
++            }
+         }
++        MSX.TimingRecord.disperse_ms += MSXtiming_wallTimeMs() - disperseStartMs;
+     }
+-    MSX.TimingRecord.disperse_ms += MSXtiming_wallTimeMs() - timer;
+ }
+ 
+ 
+diff --git a/src/solver/msxtiming.c b/src/solver/msxtiming.c
+index 6bc7932..762b05c 100644
+--- a/src/solver/msxtiming.c
++++ b/src/solver/msxtiming.c
+@@ -135,7 +135,8 @@ int MSXtiming_open(void)
+     fprintf(TimingFile,
+         "record,step_count,sim_time_sec,full_coupling,equil_time_embedded,total_ms,react_ms,advect_ms,"
+         "advect_skip_overhead_ms,advect_newseg_ms,advect_wall_newseg_ms,advect_wall_shift_ms,"
+-        "mix_ms,release_ms,disperse_ms,react_pipe_tol_ms,react_pipe_loop_ms,react_tank_tol_ms,"
++        "mix_ms,release_ms,disperse_ms,dispersion_pipe_ms,solve_nodequal_ms,segqual_update_ms,"
++        "react_pipe_tol_ms,react_pipe_loop_ms,react_tank_tol_ms,"
+         "react_tank_loop_ms,react_error_check_ms,react_other_ms,error_code\n");
+     fprintf(SegmentStatsFile,
+         "record,quality_step,sim_time_sec,active_pipe_count,active_chunks_64,total_segment_count,"
+@@ -170,13 +171,15 @@ void MSXtiming_close(void)
+         }
+         shareSum = hydvarShare + rateOdeShare + equilShare + formulaShare + massBalanceShare;
+         fprintf(TimingFile,
+-            "TOTAL,%lld,%.6f,%d,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d\n",
++            "TOTAL,%lld,%.6f,%d,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d\n",
+             TotalTiming.step_count, TotalTiming.sim_time_sec,
+             TotalTiming.full_coupling, TotalTiming.equil_time_embedded,
+             TotalTiming.total_ms, TotalTiming.react_ms, TotalTiming.advect_ms,
+             TotalTiming.advect_skip_overhead_ms, TotalTiming.advect_newseg_ms,
+             TotalTiming.advect_wall_newseg_ms, TotalTiming.advect_wall_shift_ms,
+             TotalTiming.mix_ms, TotalTiming.release_ms, TotalTiming.disperse_ms,
++            TotalTiming.dispersion_pipe_ms, TotalTiming.solve_nodequal_ms,
++            TotalTiming.segqual_update_ms,
+             TotalTiming.react_pipe_tol_ms, TotalTiming.react_pipe_loop_ms,
+             TotalTiming.react_tank_tol_ms, TotalTiming.react_tank_loop_ms,
+             TotalTiming.react_error_check_ms, TotalTiming.react_other_ms,
+@@ -301,6 +304,9 @@ void MSXtiming_endStep(int errorCode)
+     TotalTiming.mix_ms += t->mix_ms;
+     TotalTiming.release_ms += t->release_ms;
+     TotalTiming.disperse_ms += t->disperse_ms;
++    TotalTiming.dispersion_pipe_ms += t->dispersion_pipe_ms;
++    TotalTiming.solve_nodequal_ms += t->solve_nodequal_ms;
++    TotalTiming.segqual_update_ms += t->segqual_update_ms;
+     TotalTiming.react_pipe_tol_ms += t->react_pipe_tol_ms;
+     TotalTiming.react_pipe_loop_ms += t->react_pipe_loop_ms;
+     TotalTiming.react_tank_tol_ms += t->react_tank_tol_ms;
+diff --git a/src/solver/msxtypes.h b/src/solver/msxtypes.h
+index 00ffac2..9934ded 100644
+--- a/src/solver/msxtypes.h
++++ b/src/solver/msxtypes.h
+@@ -420,6 +420,9 @@ typedef struct                         // Aggregated CPU timing record
+     double mix_ms;
+     double release_ms;
+     double disperse_ms;
++    double dispersion_pipe_ms;
++    double solve_nodequal_ms;
++    double segqual_update_ms;
+     double react_pipe_tol_ms;
+     double react_pipe_loop_ms;
+     double react_tank_tol_ms;
